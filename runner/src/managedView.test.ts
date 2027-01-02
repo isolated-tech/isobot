@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RunnerConfig } from "./config.js";
 import type { ManagedEdit } from "./managedEdit.js";
-import { ago, applyManagedKey, AREAS, managedCells, managedDetail, managedFoot, managedSnapshot, managedTapFoot, managedText, managedView, parseManagedKeys, repoFrom, settle, toggleEdit, typeInto, withEdits, type ManagedState } from "./managedView.js";
+import { ago, applyManagedKey, AREAS, managedCells, managedDetail, managedFoot, managedFrame, managedSnapshot, managedTapFoot, managedText, managedView, parseManagedKeys, repoFrom, settle, toggleEdit, typeInto, withEdits, type ManagedState } from "./managedView.js";
 import { Store } from "./store.js";
 import { visibleWidth } from "./storesView.js";
 import { loadSetup } from "./testing.js";
@@ -303,6 +303,26 @@ test("an app being added has its own row, and staged views fit every pane", () =
     const state = settle(shown, { mode, repo, area, top: 0 });
     assert.ok([...managedView(shown, state, { width, color: true, now }).lines, ...managedDetail(shown, state, { width, color: true, now })].every(l => visibleWidth(l) <= width));
   }
+});
+
+test("a short pane gives its rows to the grid", () => {
+  const snap = snapshot();
+  const plain = (l: string) => l.replace(/\x1b\[[\d;]*m/g, "");
+  for (const area of snap.areas) {
+    const detail = managedDetail(snap, settle(snap, { ...start, repo: APP, area: area.id }), { width: 81, color: true, now });
+    const f = managedFrame(detail, 81, 18, 2);
+    assert.ok(f.page >= 10, `${area.id}: ${f.page} rows of grid`);
+    assert.equal(f.top + f.page + f.detail.length + 2, 18, "every row is used once");
+    assert.match(plain(f.detail[0]), /^── app · .+ ─+$/);
+    assert.equal(visibleWidth(f.detail[0]), 81);
+    assert.ok(f.detail.every(Boolean), "no blank rows");
+  }
+  const long = managedFrame(["x".repeat(200), ...Array(9).fill("more")], 81, 18, 2);
+  assert.deepEqual([visibleWidth(long.detail[0]), long.detail.length], [81, 5]);
+  // A tab of its own and a phone keep their fixed layout.
+  const tall = managedFrame(["title", "on"], 164, 63, 2);
+  assert.deepEqual([tall.short, tall.top, tall.page, tall.detail.length], [false, 2, 50, 8]);
+  assert.equal(managedFrame(["title"], 49, 25, 4).short, false);
 });
 
 test("the prompt takes typing, pasting and links", () => {

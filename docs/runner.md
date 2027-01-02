@@ -132,6 +132,9 @@ what isobot may do there, its last and next run, what it found, and what to do w
 Under 80 columns (a phone) the names get shorter and the grid scrolls sideways: swipe, `[` and `]`, or tap the
 `‹ 1–5/21 ›` in its corner. The detail wraps instead of being cut, and the keys are buttons to tap.
 
+Under 30 rows (a pane sharing its tab, as in Rex's Boards) the grid gets the room: the detail shrinks to what it says, and
+the legend shows only while there's no message. Zoom the pane for the full text.
+
 Arrows, the wheel or a click select, `n` jumps to the next cell that needs a look, Enter or `o` opens its page, `b`
 the board. What's managed comes from `runner/config/isobot.json`, and how it's going from the records the duties keep in
 runner.sqlite, which every runner shares, so reading it makes no API calls. A new duty that works per

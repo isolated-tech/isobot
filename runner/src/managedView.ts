@@ -966,7 +966,7 @@ export interface ManagedTuiOptions {
  * The last two lines: what's happening (a prompt, a message, unsaved changes, a save on its way), and under it the keys,
  * which nothing ever covers.
  */
-export function managedFoot(o: { mode: ManagedMode; prompt?: { label: string; text: string } | null; error?: string | null; message?: string; staged?: number; progress?: string; more?: number }, width: number): [status: string, keys: string] {
+export function managedFoot(o: { mode: ManagedMode; prompt?: { label: string; text: string } | null; error?: string | null; message?: string; staged?: number; progress?: string; more?: number; short?: boolean }, width: number): [status: string, keys: string] {
   const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
   const cyan = (s: string) => `\x1b[36m${s}\x1b[0m`;
   if (o.prompt) {
@@ -975,9 +975,13 @@ export function managedFoot(o: { mode: ManagedMode; prompt?: { label: string; te
   }
   const status = o.error ? `\x1b[31mread failed, showing the last read: ${line(o.error)}\x1b[0m`
     : [o.staged ? `\x1b[1;35m${plural(o.staged, "change")} not saved\x1b[0m` : "", o.message ? cyan(o.message) : o.progress ? cyan(o.progress) : ""].filter(Boolean).join(dim(" · "));
-  const keys = [
+  const more = o.more && o.more > 0 ? [`↓ ${o.more} more`] : [];
+  const keys = o.short ? [
+    ...(o.staged ? ["s save", "u undo"] : []), "↑↓←→", "Space on/off", "a add", `tab ${o.mode === "apps" ? "by area" : "by app"}`,
+    "n next", "⏎ open", ...more, "b board", "r refresh", "q quit",
+  ] : [
     ...(o.staged ? ["s save", "u undo all"] : []), "↑↓←→ select", "Space on/watch/off", "a add app", `tab ${o.mode === "apps" ? "by area" : "by app"}`,
-    "n next to look at", "⏎ open", "b board", "r refresh", "q quit", ...(o.more && o.more > 0 ? [`↓ ${o.more} more`] : []),
+    "n next to look at", "⏎ open", "b board", "r refresh", "q quit", ...more,
   ];
   return [status, dim(keys.join(" · "))];
 }
@@ -1019,6 +1023,31 @@ export function managedTapFoot(o: Parameters<typeof managedFoot>[0], width: numb
 
 /** Lines kept for the selected cell under the list: a rule, then up to seven lines. */
 const DETAIL = 8;
+/** Under this many rows (a pane sharing its tab) the rows go to the grid: see `managedFrame`. */
+const SHORT_PANE = 30;
+const SHORT_DETAIL = 5;
+
+/**
+ * How a pane's rows are shared out: `top` above the grid, `page` for it, then `detail`, the legend (unless the foot has
+ * it) and the foot. A short pane gets no blank rows: the detail's title sits in its divider, it's only as tall as what it
+ * says (up to 5 rows), and the legend is on the message line while there's no message.
+ */
+export function managedFrame(detail: string[], width: number, height: number, foot: number): { short: boolean; top: number; page: number; detail: string[] } {
+  const narrow = width < NARROW;
+  const short = !narrow && height < SHORT_PANE;
+  const rule = (n: number) => `\x1b[2m${"─".repeat(Math.max(0, n))}\x1b[0m`;
+  const top = short ? 1 : 2;
+  let rows: string[];
+  if (short) {
+    const title = cut(detail[0] ?? "", width - 6);
+    rows = [`${rule(2)} ${title} ${rule(width - visibleWidth(title) - 4)}`, ...detail.slice(1)].slice(0, SHORT_DETAIL);
+  } else {
+    const room = narrow ? Math.max(6, Math.min(14, Math.floor(height / 3))) : DETAIL;
+    rows = [rule(width), ...detail].slice(0, room);
+    while (rows.length < room) rows.push("");
+  }
+  return { short, top, page: Math.max(1, height - top - rows.length - (short ? 0 : 1) - foot), detail: rows };
+}
 
 export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
   const out = process.stdout;
@@ -1036,8 +1065,7 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
   let progress = "";
   let error: string | null = null;
   let message = "";
-  let shown: { hits: ManagedLayout["hits"]; page: number; across: number; foot: Map<number, Hit[]>; footAt: number } = { hits: new Map(), page: 1, across: 1, foot: new Map(), footAt: 0 };
-  const TOP = 2;
+  let shown: { hits: ManagedLayout["hits"]; top: number; page: number; across: number; foot: Map<number, Hit[]>; footAt: number } = { hits: new Map(), top: 2, page: 1, across: 1, foot: new Map(), footAt: 0 };
 
   const draw = () => {
     const width = out.columns ?? 120;
@@ -1047,8 +1075,8 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     const view = managedView(snap, state, { width, color: true });
     const narrow = width < NARROW;
     const tap = narrow ? managedTapFoot({ mode: state.mode, prompt, error, message, staged: edits.length, progress }, width) : null;
-    const room = narrow ? Math.max(6, Math.min(14, Math.floor(height / 3))) : DETAIL;
-    const page = Math.max(1, height - TOP - room - 1 - (tap ? tap.lines.length : 2));
+    const frame = managedFrame(managedDetail(snap, state, { width, color: true }), width, height, tap ? tap.lines.length : 2);
+    const { page, short } = frame;
     // Follow the selection; at the first row, show the headings above it too.
     let top = Math.min(state.top, Math.max(0, view.lines.length - page));
     if (view.at < top + 1) top = Math.max(0, view.at - 1);
@@ -1056,18 +1084,17 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     state = { ...state, top, left: state.mode === "apps" ? view.left : state.left };
     const body = view.lines.slice(top, top + page);
     while (body.length < page) body.push("");
-    const detail = [`\x1b[2m${"─".repeat(width)}\x1b[0m`, ...managedDetail(snap, state, { width, color: true })].slice(0, room);
-    while (detail.length < room) detail.push("");
     const more = view.lines.length - top - page;
-    const foot = tap?.lines ?? managedFoot({ mode: state.mode, prompt, error, message, staged: edits.length, progress, more }, width);
-    const screen = [managedHeader(snap, true, width), "", ...body, ...detail, narrow ? shortLegend() : legend(true), ...foot];
-    shown = { hits: view.hits, page, across: view.across, foot: tap?.hits ?? new Map(), footAt: Math.min(screen.length, height) - foot.length };
+    const foot = tap?.lines ?? managedFoot({ mode: state.mode, prompt, error, message, staged: edits.length, progress, more, short }, width);
+    if (short && !foot[0]) foot[0] = shortLegend();
+    const screen = [managedHeader(snap, true, width), ...(short ? [] : [""]), ...body, ...frame.detail, ...(short ? [] : [narrow ? shortLegend() : legend(true)]), ...foot];
+    shown = { hits: view.hits, top: frame.top, page, across: view.across, foot: tap?.hits ?? new Map(), footAt: Math.min(screen.length, height) - foot.length };
     out.write(`\x1b[?2026h\x1b[H${screen.slice(-height).map(l => `${cut(l, width)}\x1b[K`).join("\r\n")}\x1b[J\x1b[?2026l`);
   };
   const hitAt = (x: number, y: number): Hit | undefined => {
     // A click on the detail selects nothing, and while a prompt is open only its buttons count.
     const row = y >= shown.footAt ? shown.foot.get(y - shown.footAt)
-      : !prompt && y >= TOP && y < TOP + shown.page ? shown.hits.get(y - TOP + state.top) : undefined;
+      : !prompt && y >= shown.top && y < shown.top + shown.page ? shown.hits.get(y - shown.top + state.top) : undefined;
     return row?.filter(h => h.from <= x).at(-1);
   };
   const refresh = () => {
