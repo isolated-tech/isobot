@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { loadGitHubApp, tokenAuth, type GitHubAuth } from "./githubApp.js";
 import type { ChatConfig } from "./chat.js";
 import type { DeviceSpec } from "./devices.js";
+import type { EvidenceRun } from "./evidenceRun.js";
 import { cloudDutyErrors, isDuty, type Duty } from "./duties.js";
 import { BUDGET_CLASSES, type BudgetClass, type BudgetSettings } from "./budget.js";
 import { ENGINE_NAMES, type EngineChoice, type EngineName } from "./engines.js";
@@ -83,6 +84,11 @@ export interface RepoPolicy {
    */
   devices?: DeviceSpec;
   /**
+   * Committed records of slow device tests the runner renews itself when a check says one is out of date
+   * (evidenceRun.ts), instead of sending the builder to fix it.
+   */
+  evidenceRuns?: EvidenceRun[];
+  /**
    * The nightly e2e regression run (nightlyE2e.ts): the whole `.argent/e2e` suite on main, once a night, on the
    * runner's background-class devices. Off unless `enabled` is true.
    */
@@ -108,6 +114,8 @@ export interface RepoPolicy {
    * posted in the app's Discord channel. Needs the runner-wide `betas`. Most fields default from `train` and `aso`.
    */
   betas?: BetaAppConfig;
+  /** Keep one message about the app current in its Discord overview channel (overviews.ts). */
+  overview?: OverviewConfig;
   /**
    * Only files matching these globs may change for an automatic merge. Set by the content train for its
    * own jobs (the site's directory); unset means anywhere.
@@ -302,6 +310,11 @@ export interface NightlyE2eConfig {
    * every test fails at its launch step.
    */
   setup?: Partial<Record<"ios" | "android", string[]>>;
+  /**
+   * Commands run before every test, per platform, as `setup` is: for clearing the app's data, so one test's leftovers
+   * can't fail the next. A command that fails is logged and the test runs anyway.
+   */
+  beforeEach?: Partial<Record<"ios" | "android", string[]>>;
   /**
    * Tests to leave out, by file name without `.yaml` (`*` matches any part): the ones a fresh simulator or emulator
    * can never pass, such as those that need a physical phone or a paired Mac.
@@ -565,6 +578,12 @@ export interface SecurityLimits {
   gitleaks?: string;
 }
 
+/** The nightly app scan (appRescan.ts). It only suggests areas: leave the block out to turn it off. */
+export interface AppScanConfig {
+  /** Local hours [from, to) the scan starts in. Default [1, 7]. */
+  hours?: [number, number];
+}
+
 /** The nightly failure review (failureReview.ts). What it finds is fixed without the owner: leave the block out to turn it off. */
 export interface FailureReviewLimits {
   /** How far back failures are grouped. Default 7. */
@@ -741,8 +760,6 @@ export interface TrainConfig {
   changelog?: string;
   /** Announce each version to users in Discord once it's live on the App Store (launch.ts). */
   launch?: LaunchConfig;
-  /** Keep a standing overview message in the app's Discord overview channel current after each App Store release (overview.ts). */
-  overview?: OverviewConfig;
   /**
    * Ship to TestFlight instead of the App Store: each train uploads a build, adds it to this external
    * group and submits it for Beta App Review. Nothing goes to App Review, and the launch post
@@ -937,11 +954,17 @@ export interface BetaAppConfig {
   testflight?: boolean;
   /** Post Google Play testing-track releases. Default true. */
   play?: boolean;
+  /** Post each version that goes live on the App Store. For an app without a train: `train.launch` posts a train's. Default false. */
+  appStore?: boolean;
 }
 
 export interface OverviewConfig {
   /** The app's overview channel. Needs the bot. The message id is kept by the runner. */
   channelId: string;
+  /** The app's name as users know it; defaults to train.launch.name, then betas.name, then the repo name. */
+  name?: string;
+  /** App Store app id; defaults to train.appId, then betas.appId, then aso.appId. */
+  appId?: string;
   /** A short description of the app. */
   description?: string;
   /** Website, docs and other routes to list under the App Store link. */
@@ -999,6 +1022,11 @@ export interface RunnerConfig {
    */
   cloudDuties?: string[];
   maxConcurrentJobs: number;
+  /**
+   * false: nothing builds on Cloudflare. Every repository and content site builds on the Macs whatever its `executor`
+   * says (localOnly), and the control container builds nothing (buildsSetting). Default true.
+   */
+  cloudBuilds?: boolean;
   /**
    * Cloud builds (`executor: "cloudflare"`) at once, across all repositories; one content and one issue job per
    * repository at a time. They run
@@ -1078,6 +1106,8 @@ export interface RunnerConfig {
   crashes?: CrashLimits;
   /** The nightly security audit (security.ts): dependencies, secrets and an agent's code review. Off without this block. */
   security?: SecurityLimits;
+  /** The nightly scan of every app for areas it could add (appRescan.ts). Off without this block. */
+  appScan?: AppScanConfig;
   /** The nightly review of repeated check failures (failureReview.ts). Off without this block. */
   failureReview?: FailureReviewLimits;
   /** The weekly site consistency audit (siteAudit.ts); per-site settings live in each repo's `siteAudit`. Off without this block. */
@@ -1347,7 +1377,26 @@ export const LIVE_ROOT = path.resolve(ROOT, "..");
 export function loadConfig(file = process.env.ISOBOT_RUNNER_CONFIG ?? path.join(ROOT, "config", "isobot.json")): RunnerConfig {
   const raw = JSON.parse(readFileSync(file, "utf8")) as RunnerConfig;
   validateConfig(raw);
-  return raw;
+  return raw.cloudBuilds === false ? localOnly(raw) : raw;
+}
+
+/** `cloudBuilds: false`: every `executor` becomes "local". The file keeps them, for when cloud builds are back on. */
+function localOnly(config: RunnerConfig): RunnerConfig {
+  for (const policy of [config.defaults, ...Object.values(config.repos)]) {
+    if (policy.executor) policy.executor = "local";
+    if (policy.content?.executor) policy.content.executor = "local";
+  }
+  return config;
+}
+
+/**
+ * ISOBOT_BUILDS under the shared config. With `cloudBuilds: false` the Macs build everything: "parity" and "auto" leave
+ * the rest to the control container, which has no Xcode, simulators or check sandbox and so builds nothing.
+ */
+export function buildsSetting(config: Pick<RunnerConfig, "cloudBuilds">, env: Pick<Environment, "builds" | "role">): Environment["builds"] {
+  if (config.cloudBuilds !== false) return env.builds;
+  if (env.role === "control") return "off";
+  return env.builds === "off" ? "off" : "on";
 }
 
 /**
@@ -1442,6 +1491,7 @@ export function validateConfig(config: RunnerConfig): void {
   if (!(config.triageMinutes >= 1)) fail("triageMinutes must be at least 1");
   for (const error of cloudDutyErrors(config.cloudDuties)) fail(error);
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
+  if (config.cloudBuilds !== undefined && typeof config.cloudBuilds !== "boolean") fail("cloudBuilds must be true or false");
   if (config.maxCloudJobs !== undefined && !(Number.isInteger(config.maxCloudJobs) && config.maxCloudJobs >= 1 && config.maxCloudJobs <= 32)) fail("maxCloudJobs must be 1-32");
   if (config.i18n !== undefined) {
     const t = config.i18n;
@@ -1589,6 +1639,8 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("security.hours must be [from, to], hours 0-24");
     for (const r of c.repos ?? []) if (!config.repos[r]) fail(`security.repos: ${r} isn't in repos`);
   }
+  const scanHours = config.appScan?.hours;
+  if (scanHours !== undefined && !(Array.isArray(scanHours) && scanHours.length === 2 && scanHours.every(h => Number.isInteger(h) && h >= 0 && h <= 24) && scanHours[0] < scanHours[1])) fail("appScan.hours must be [from, to], hours 0-24");
   if (config.failureReview) {
     const c = config.failureReview;
     const int = (v: unknown, min: number, max: number) => v === undefined || (Number.isInteger(v) && (v as number) >= min && (v as number) <= max);
@@ -1691,11 +1743,13 @@ export function validateConfig(config: RunnerConfig): void {
     if (!whole(n.maxMinutes, 10, 600)) fail(`${name}: e2eNightly.maxMinutes must be 10-600`);
     if (!whole(n.deviceWaitMinutes, 0, 240)) fail(`${name}: e2eNightly.deviceWaitMinutes must be 0-240`);
     if (n.skip !== undefined && !(Array.isArray(n.skip) && n.skip.every(t => typeof t === "string" && /^[\w*-]+$/.test(t)))) fail(`${name}: e2eNightly.skip must list test names without .yaml (* matches any part)`);
-    if (n.setup !== undefined) {
-      if (typeof n.setup !== "object" || n.setup === null || Array.isArray(n.setup)) fail(`${name}: e2eNightly.setup must map ios/android to lists of commands`);
-      for (const [p, commands] of Object.entries(n.setup)) {
-        if (!platforms.includes(p as "ios")) fail(`${name}: e2eNightly.setup: unknown platform ${p}`);
-        if (!(Array.isArray(commands) && commands.every(c => typeof c === "string" && c.trim()))) fail(`${name}: e2eNightly.setup.${p} must be a list of commands`);
+    for (const key of ["setup", "beforeEach"] as const) {
+      const lists = n[key];
+      if (lists === undefined) continue;
+      if (typeof lists !== "object" || lists === null || Array.isArray(lists)) fail(`${name}: e2eNightly.${key} must map ios/android to lists of commands`);
+      for (const [p, commands] of Object.entries(lists)) {
+        if (!platforms.includes(p as "ios")) fail(`${name}: e2eNightly.${key}: unknown platform ${p}`);
+        if (!(Array.isArray(commands) && commands.every(c => typeof c === "string" && c.trim()))) fail(`${name}: e2eNightly.${key}.${p} must be a list of commands`);
       }
     }
   }
@@ -1890,13 +1944,6 @@ export function validateConfig(config: RunnerConfig): void {
         if (!/^\d{17,20}$/.test(t.launch.channelId ?? "")) fail(`${name}: train.launch.channelId must be a Discord channel id`);
         if (t.launch.storeUrl !== undefined && !/^https:\/\/\S+$/.test(t.launch.storeUrl)) fail(`${name}: train.launch.storeUrl must be an https URL`);
       }
-      if (t.overview) {
-        if (!/^\d{17,20}$/.test(t.overview.channelId ?? "")) fail(`${name}: train.overview.channelId must be a Discord channel id`);
-        if (!t.launch) fail(`${name}: train.overview needs train.launch (it's updated with the launch)`);
-        for (const link of t.overview.links ?? []) {
-          if (!link?.label || !/^https:\/\/\S+$/.test(link.url ?? "")) fail(`${name}: train.overview.links need a label and an https url`);
-        }
-      }
       if (t.production) {
         const p = t.production;
         if (!t.testflight) fail(`${name}: train.production promotes TestFlight builds, so it needs train.testflight`);
@@ -1952,11 +1999,23 @@ export function validateConfig(config: RunnerConfig): void {
         if (f.skipPaths !== undefined && !(Array.isArray(f.skipPaths) && f.skipPaths.every(x => typeof x === "string" && x.trim() && !x.startsWith("/")))) fail(`${name}: playTrain.fastLane.skipPaths must be repo-relative path prefixes`);
       }
     }
+    if (policy.overview) {
+      const o = policy.overview;
+      if (!/^\d{17,20}$/.test(o.channelId ?? "")) fail(`${name}: overview.channelId must be a Discord channel id`);
+      if (o.appId !== undefined && !/^\d{6,12}$/.test(o.appId)) fail(`${name}: overview.appId must be a numeric App Store id`);
+      if (!(o.appId ?? policy.train?.appId ?? policy.betas?.appId ?? policy.aso?.appId)) fail(`${name}: overview needs an App Store id (overview.appId)`);
+      for (const link of o.links ?? []) {
+        if (!link?.label || !/^https:\/\/\S+$/.test(link.url ?? "")) fail(`${name}: overview.links need a label and an https url`);
+      }
+    }
     if (policy.betas) {
       const b = policy.betas;
       if (b.enabled !== undefined && typeof b.enabled !== "boolean") fail(`${name}: betas.enabled must be true or false`);
       if (b.testflight !== undefined && typeof b.testflight !== "boolean") fail(`${name}: betas.testflight must be true or false`);
       if (b.play !== undefined && typeof b.play !== "boolean") fail(`${name}: betas.play must be true or false`);
+      if (b.appStore !== undefined && typeof b.appStore !== "boolean") fail(`${name}: betas.appStore must be true or false`);
+      if (b.appStore && policy.train?.launch) fail(`${name}: betas.appStore is for an app without train.launch, which already posts App Store versions`);
+      if (b.appStore && !(b.appId ?? policy.train?.appId ?? policy.aso?.appId)) fail(`${name}: betas.appStore needs betas.appId`);
       if (b.channelId !== undefined && !/^\d{17,20}$/.test(b.channelId)) fail(`${name}: betas.channelId must be a Discord channel id`);
       if (b.appId !== undefined && !/^\d{6,12}$/.test(b.appId)) fail(`${name}: betas.appId must be a numeric App Store id`);
       if (b.platform !== undefined && b.platform !== "IOS" && b.platform !== "MAC_OS") fail(`${name}: betas.platform must be IOS or MAC_OS`);
@@ -1978,8 +2037,17 @@ export function validateConfig(config: RunnerConfig): void {
       engine(where, value);
       if (value === "codex" && !config.builder.codex) fail(`${where}: add a builder.codex block to use the codex engine`);
     }
+    for (const e of policy.evidenceRuns ?? []) {
+      const files = Object.entries(e.files ?? {});
+      const inside = (p: unknown) => typeof p === "string" && p.length > 0 && !path.isAbsolute(p) && !p.split("/").some(part => part === ".." || part === ".git" || part === "");
+      if (!e.name?.trim() || !e.when?.trim() || !e.run?.trim()) fail(`${name}: evidenceRuns need name, when and run`);
+      if (!files.length || !files.every(([from, to]) => inside(from) && inside(to))) fail(`${name}: evidenceRuns "${e.name}" needs files, paths inside the repository`);
+      if (e.platform !== undefined && !policy.devices?.[e.platform]) fail(`${name}: evidenceRuns "${e.name}" runs on ${e.platform}, which the repository's devices don't have`);
+      if (e.timeoutMinutes !== undefined && !(e.timeoutMinutes > 0 && e.timeoutMinutes <= 90)) fail(`${name}: evidenceRuns "${e.name}" timeoutMinutes must be 1 to 90`);
+    }
     if (policy.devices) {
       const d = policy.devices;
+      if (d.android?.memoryMb !== undefined && !(Number.isInteger(d.android.memoryMb) && d.android.memoryMb >= 1024 && d.android.memoryMb <= 8192)) fail(`${name}: devices.android.memoryMb must be 1024 to 8192`);
       if (d.ios && !d.ios.deviceType?.trim()) fail(`${name}: devices.ios.deviceType is required (e.g. "iPhone 17")`);
       if (d.android && !/^[\w.-]+$/.test(d.android.avd ?? "")) fail(`${name}: devices.android.avd must be an AVD name`);
       if (d.ios?.slimExcept !== undefined && !/^[\w-]*(,[\w-]+)*$/.test(d.ios.slimExcept)) fail(`${name}: devices.ios.slimExcept must be comma-separated simslim categories`);
@@ -2083,7 +2151,7 @@ function withoutOff(policy: RepoPolicy): RepoPolicy {
   if (off.has("jobs")) delete out.jobReview;
   // The train's launch block stays: it also names the app. The train asks areaOn before it posts.
   if (off.has("discordPosts")) out.betas = { ...out.betas, enabled: false };
-  if (off.has("discordOverview") && out.train) { out.train = { ...out.train }; delete out.train.overview; }
+  if (off.has("discordOverview")) delete out.overview;
   // Content issues already filed still build under the content policy, so the block stays.
   const still = (area: WatchArea) => off.has(area) || Boolean(policy.watch?.includes(area));
   if (still("seo") && out.content) out.content = { ...out.content, perDay: undefined, perWeek: 0 };

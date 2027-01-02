@@ -2,6 +2,7 @@
   "pollSeconds": 60,
   "triageMinutes": 2,
   "maxConcurrentJobs": 3,
+  "cloudBuilds": false,
   "cloudDuties": [
     "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "failure-review", "site-audit", "parity", "i18n",
     "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "reporters", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "issue-sweep", "tree",
@@ -62,6 +63,7 @@
     "repos": ["codybontecou/health-md", "codybontecou/vox.md", "codybontecou/whereday", "codybontecou/GitSync.md", "codybontecou/screentime.md", "codybontecou/Instarep.ly", "codybontecou/imghost", "codybontecou/pocketcut", "codybontecou/ugc-community", "codybontecou/isolated-tech-website"]
   },
   "security": { "autoApprove": true },
+  "appScan": {},
   "failureReview": { "runnerRepo": "codybontecou/isobot" },
   "siteAudit": { "autoApprove": true },
   "parity": { "autoApprove": true, "issuesPerPass": 12, "maxBuilds": 1, "executor": "mac" },
@@ -261,6 +263,11 @@
   },
   "repos": {
     "codybontecou/health-md": {
+      "overview": {
+        "channelId": "1498817709666992230",
+        "description": "Turns the health data on your phone into a daily Markdown note in Obsidian or any folder, on the schedule you choose. CSV and JSON exports too.\nQuestions and bug reports: <#1498859762236788839>.",
+        "links": [{"label": "Website", "url": "https://healthmd.app/"}, {"label": "Google Play", "url": "https://play.google.com/store/apps/details?id=com.healthmd.android"}]
+      },
       "e2eNightly": {
         "enabled": true,
         "platforms": [
@@ -278,12 +285,22 @@
           "v4-upgrade-from-35",
           "v4-parity-ios-mac-connected",
           "ipad-*",
-          "whats-new-changelog-device"
+          "whats-new-changelog-device",
+          "v4-parity-ios-automation",
+          "v4-parity-ios-metrics",
+          "v4-parity-ios-settings",
+          "daily-note-fields-iphone"
         ],
         "setup": {
           "ios": [
             "make -C apps/apple prepare-healthmd-core-rust && xcodebuild build -project apps/apple/HealthMd.xcodeproj -scheme HealthMd -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/nightly -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=''",
-            "for app in .derived/nightly/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
+            "for app in .derived/nightly/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done",
+            "xcrun simctl spawn \"$ISOBOT_IOS_SIMULATOR\" defaults write com.apple.launchservices.schemeapproval 'com.apple.CoreSimulator.CoreSimulatorBridge-->healthmd' com.codybontecou.obsidianhealth"
+          ]
+        },
+        "beforeEach": {
+          "ios": [
+            "argent run clear-app-data --udid \"$ISOBOT_IOS_SIMULATOR\" --bundleId com.codybontecou.obsidianhealth"
           ]
         }
       },
@@ -389,6 +406,11 @@
       }
     },
     "codybontecou/GitSync.md": {
+      "overview": {
+        "channelId": "1498817663491637382",
+        "description": "A Git client for Markdown notes and code on your phone. Edit your files, review the changes, then commit and push to GitHub or any other Git remote.\nQuestions and bug reports: <#1498859760827764789>.",
+        "links": [{"label": "Website", "url": "https://gitsync.md/"}, {"label": "Google Play", "url": "https://play.google.com/store/apps/details?id=com.bontecou.syncmd"}]
+      },
       "executor": "cloudflare",
       "macRelay": true,
       "checksOn": "mac",
@@ -477,6 +499,17 @@
       }
     },
     "codybontecou/Instarep.ly": {
+      "overview": {
+        "channelId": "1498817736262946826",
+        "description": "A keyboard that writes replies for you, with AI that runs on your device. Copy a comment or message, switch to the Instarep.ly keyboard and tap Generate.\nQuestions and bug reports: <#1498859765348958359>.",
+        "links": [{"label": "Website", "url": "https://isolated.tech/apps/instareply"}]
+      },
+      "betas": {
+        "channelId": "1498086755545645097",
+        "name": "Instarep.ly",
+        "appId": "6754865693",
+        "joinUrl": "https://testflight.apple.com/join/Ns325Taf"
+      },
       "never": ["play", "parity"],
       "executor": "cloudflare",
       "macRelay": true,
@@ -494,6 +527,11 @@
       "notes": "iOS app with a custom keyboard extension (InstaReply/InstaReply.xcodeproj, schemes InstaReply and InstaReplyKeyboard) plus a Cloudflare worker under worker/onboarding-analytics. The app has no test target, so the runner checks that it builds and runs the worker's tests and typecheck; GitHub CI (.github/workflows/ci.yml) runs the worker checks too. Check visible changes on the job's simulator with argent."
     },
     "codybontecou/imghost": {
+      "overview": {
+        "channelId": "1498817718709784677",
+        "description": "Turns a photo, screenshot or video into a link you can paste anywhere, as a direct URL, Markdown, HTML or BBCode.\nQuestions and bug reports: <#1498859768608063628>.",
+        "links": [{"label": "Website", "url": "https://imghost.isolated.tech/"}]
+      },
       "aso": {
         "appId": "6758588596",
         "autonomy": "propose"
@@ -536,6 +574,11 @@
           "hour": 10,
           "minBetaHours": 48,
           "holdHours": 4
+        },
+        "launch": {
+          "channelId": "1498086782556962898",
+          "name": "imghost",
+          "storeUrl": "https://apps.apple.com/app/id6758588596"
         }
       },
       "never": ["play", "parity"],
@@ -597,6 +640,11 @@
       "notes": "Tether: an iPad (Tether, iOS target, Client/) as screen, keyboard and trackpad for several Macs running Tether Host (macOS menu bar app, Host/), with Shared/ code used by both. Tether.xcodeproj is generated by XcodeGen from project.yml: change project.yml for targets, settings or files, then run xcodegen generate and commit both. There's no test target and no GitHub CI, so the runner's checks only build both apps; say in the PR what a person should check on a real iPad and Mac (streaming, input, switching Macs, sound, mic), since none of that runs on a simulator. Keep the README in step with behaviour changes. Not on the App Store: Tools/deploy.sh installs it on the owner's own Macs and iPad from a post-commit hook in the owner's checkout, so merging a PR on GitHub doesn't install anything."
     },
     "codybontecou/whereday": {
+      "overview": {
+        "channelId": "1498817752285184181",
+        "description": "A private record of the places you visit and the routes you travel. Replay any day on a map and count your days in each country.\nQuestions and bug reports: <#1498859763973230653>.",
+        "links": [{"label": "Website", "url": "https://whereday.com/"}, {"label": "Google Play", "url": "https://play.google.com/store/apps/details?id=com.bontecou.whereday"}]
+      },
       "executor": "cloudflare",
       "macRelay": true,
       "checksOn": "mac",
@@ -691,6 +739,11 @@
       }
     },
     "codybontecou/vox.md": {
+      "overview": {
+        "channelId": "1498817726624305264",
+        "description": "Quick capture for Obsidian vaults and Markdown folders. Speak, type, scan or share, and it lands in the right note. Voice is transcribed on your device.\nQuestions and bug reports: <#1498859767186194474>.",
+        "links": [{"label": "Website", "url": "https://vox.isolated.tech/"}, {"label": "Google Play", "url": "https://play.google.com/store/apps/details?id=md.vox.android"}]
+      },
       "executor": "cloudflare",
       "macRelay": true,
       "checksOn": "mac",
@@ -706,10 +759,25 @@
         },
         "android": {
           "avd": "isobot-api35",
+          "memoryMb": 4096,
           "install": "cd apps/android && ./gradlew --console=plain --no-daemon :app:installDebug"
         }
       },
-      "notes": "SwiftUI iOS/Mac/Watch app plus an Android app under apps/android. The runner's checks run the app-hosted VoxboardTests on the job's simulator, as Apple CI does; GitHub Apple CI also runs the full suite on every PR. For Android changes, run the relevant tests through the isobot shell (./apps/android/gradlew -p apps/android …, connected tests on the job's emulator) and check the app there with argent.",
+      "evidenceRuns": [
+        {
+          "name": "Android model test",
+          "when": "rerun the full model gate",
+          "platform": "android",
+          "timeoutMinutes": 60,
+          "run": "out=apps/android/build/reports/local-intelligence; rm -rf \"$out\"; adb=\"$ANDROID_HOME/platform-tools/adb\"; \"$adb\" -s \"$ANDROID_SERIAL\" shell settings put secure stylus_handwriting_enabled 0; (cd apps/android && ./gradlew --console=plain --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest) && python3 apps/android/scripts/validate-local-intelligence.py --download-fixtures --fixtures \"$HOME/Library/Caches/isobot-vox-model-test\" --output \"$out\" || { for log in \"$out\"/*.log; do [ -f \"$log\" ] && grep -hE -A12 'FAILURES|^Error in|INSTRUMENTATION_STATUS: stack|INSTRUMENTATION_FAILED' \"$log\" | head -60; done; exit 1; }",
+          "files": {
+            "apps/android/build/reports/local-intelligence/receipt.json": "artifacts/validation/local-intelligence-2026-11-01/receipt.json",
+            "apps/android/build/reports/local-intelligence/instruction-evaluation.json": "artifacts/validation/local-intelligence-2026-11-01/instruction-evaluation.json",
+            "apps/android/build/reports/local-intelligence/speaker-evaluation.json": "artifacts/validation/local-intelligence-2026-11-01/speaker-evaluation.json"
+          }
+        }
+      ],
+      "notes": "SwiftUI iOS/Mac/Watch app plus an Android app under apps/android. The runner's checks run the app-hosted VoxboardTests on the job's simulator, as Apple CI does; GitHub Apple CI also runs the full suite on every PR. For Android changes, run the relevant tests through the isobot shell (./apps/android/gradlew -p apps/android …, connected tests on the job's emulator) and check the app there with argent. Changing a file the Android model test covers (EVALUATION_INPUTS in apps/android/scripts/validate-intelligence-evaluations.py) is fine when the task needs it: the runner runs that test on your commit and commits its record. Don't run it, work around those files or edit the record yourself.",
       "content": {
         "site": "vox.isolated.tech",
         "executor": "cloudflare",
@@ -812,6 +880,17 @@
       }
     },
     "codybontecou/screentime.md": {
+      "overview": {
+        "channelId": "1498817744278126703",
+        "description": "Turns your iPhone's Screen Time into a daily Markdown note in Obsidian or any folder in Files. Needs iOS 26.4 or later, and Apple makes this data available to apps in the EU only.\nQuestions and bug reports: <#1498859759745634567>.",
+        "links": [{"label": "Website", "url": "https://screentime.md/"}]
+      },
+      "betas": {
+        "channelId": "1498086721794084975",
+        "name": "screentime.md",
+        "appId": "6841074668",
+        "appStore": true
+      },
       "off": [
         "aeo"
       ],
@@ -942,6 +1021,11 @@
       }
     },
     "isolated-tech/Thumble": {
+      "overview": {
+        "channelId": "1530705365883420923",
+        "description": "Turns your phone into a game controller for your computer. The game runs on your computer and your phone sends the input over Wi-Fi. Works with games that support a controller.\nQuestions and bug reports: <#1530705372556300338>.",
+        "links": [{"label": "Website", "url": "https://thumble.io/"}, {"label": "Receiver for your computer", "url": "https://thumble.io/download"}, {"label": "Google Play", "url": "https://play.google.com/store/apps/details?id=com.thumble.android"}]
+      },
       "content": {
         "site": "thumble.io",
         "executor": "cloudflare",
@@ -1041,7 +1125,12 @@
         "everyHours": 24,
         "holdMinutes": 60,
         "fastLane": { "skipPaths": ["apps/receiver/", "apps/receiver-desktop/", "apps/website/", "apps/cloud/", "apps/downloads/", "addons/"] },
-        "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 }
+        "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 },
+        "launch": {
+          "channelId": "1530705367950954597",
+          "name": "Thumble",
+          "storeUrl": "https://apps.apple.com/app/thumble-phone-gamepad/id6826421489"
+        }
       },
       "playTrain": {
         "packageName": "com.thumble.android",

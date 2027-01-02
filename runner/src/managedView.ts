@@ -1,7 +1,11 @@
 import type { AppWeek } from "./appleAds.js";
 import type { TrackerState } from "./asoHealth.js";
-import { asoApps, configuredRepos, contentRepos, policyFor, type RunnerConfig, type SwitchArea } from "./config.js";
+import { whyFailed } from "./checks.js";
+import { asoApps, configuredRepos, contentRepos, policyFor, WATCHABLE, type RunnerConfig, type SwitchArea } from "./config.js";
+import { candidates, factsKey, type Found } from "./appRescan.js";
+import type { AppFacts } from "./appScan.js";
 import { betaApps } from "./betas.js";
+import { START } from "./appFill.js";
 import type { AiWeek } from "./content.js";
 import { nextDailyAt, nextWeeklyAt, WEEKDAYS } from "./dashboard.js";
 import { doneKey, failedKey, LAYOUT_KEY, readKey, type DiscordDone, type DiscordLayout, type DiscordRead } from "./discordRecords.js";
@@ -9,7 +13,7 @@ import type { ExperimentsSnapshot } from "./experiments.js";
 import type { Bet } from "./growth.js";
 import { I18N_MAX_FAILED_PRS } from "./i18n.js";
 import type { JobReviewSnapshot } from "./jobReview.js";
-import { areaModes, ASKS, canSwitchOn, describeEdit, isSwitchable, NEEDS, onNeedsSetup, whyNever, BUILT_IN, REPO, type AreaMode, type EditProgress, type ManagedEdit, type OpenSetup, type SavedEdit } from "./managedEdit.js";
+import { areaModes, ASKS, canSwitchOn, describeEdit, isSwitchable, NEEDS, onNeedsSetup, whyNever, BUILT_IN, REPO, type AreaMode, type EditProgress, type FillEdit, type ManagedEdit, type OpenSetup, type SavedEdit } from "./managedEdit.js";
 import type { NightlyReport } from "./nightlyE2e.js";
 import { activeHold } from "./outcomes.js";
 import type { ParitySnapshot } from "./parity.js";
@@ -108,6 +112,8 @@ export interface ManagedThing {
   modes: Partial<Record<AreaId, { now: AreaMode; can: AreaMode[] }>>;
   /** What's already known for setting an area up, to start the answer with. */
   hints: Partial<Record<AreaId, string>>;
+  /** Areas not managed here that the nightly scan found something for. */
+  found: Partial<Record<SwitchArea, Found>>;
 }
 
 export interface ManagedSnapshot {
@@ -470,10 +476,11 @@ export function managedSnapshot(live: RunnerConfig, store: ManagedStore, now = n
       const postsIn = train?.launch?.channelId ?? beta?.channelId;
       if (postsIn) {
         const done = json<DiscordDone>(doneKey("post", repo));
-        const readError = beta && [beta.appId && `betapost:testflight:${beta.appId}:${beta.platform}:error`, beta.packageName && `betapost:play:${beta.packageName}:error`]
+        const readError = beta && [beta.appId && `betapost:testflight:${beta.appId}:${beta.platform}:error`, beta.packageName && `betapost:play:${beta.packageName}:error`,
+          beta.storeAppId && `betapost:appstore:${beta.storeAppId}:${beta.platform}:error`]
           .map(k => (k ? store.cursor(k) : null)).find(Boolean);
-        const problem = gone(postsIn) ?? store.cursor(failedKey("post", repo)) ?? (readError ? `couldn't read the store for new betas: ${readError}` : null);
-        const what = [train?.launch ? "App Store versions" : "", beta?.appId || train?.launch && train.testflight ? "TestFlight betas" : "", beta?.packageName ? "Google Play betas" : ""].filter(Boolean);
+        const problem = gone(postsIn) ?? store.cursor(failedKey("post", repo)) ?? (readError ? `couldn't read the store for new versions: ${readError}` : null);
+        const what = [train?.launch || beta?.storeAppId ? "App Store versions" : "", beta?.appId || train?.launch && train.testflight ? "TestFlight betas" : "", beta?.packageName ? "Google Play betas" : ""].filter(Boolean);
         const waiting = ["launch-appstore", "launch"].map(k => json<{ version: string; build?: string }>(`train:${key}:${k}`)).find(Boolean);
         cells.discordPosts = cell({
           target: channelName(postsIn) ?? "its updates channel", mode: `posts ${what.join(", ")}`, state: problem ? "stopped" : done ? "on" : "new",
@@ -481,13 +488,13 @@ export function managedSnapshot(live: RunnerConfig, store: ManagedStore, now = n
           note: [done ? `last post: ${done.what}` : "no post recorded yet", waiting ? `${waiting.version} is posted once ${waiting.build ? "testers can install it" : "it's on the App Store"}` : ""].filter(Boolean).join("; "),
         });
       }
-      const overview = train?.overview;
+      const overview = policy.overview;
       if (overview) {
         const done = json<DiscordDone>(doneKey("overview", repo));
         const problem = gone(overview.channelId) ?? store.cursor(failedKey("overview", repo));
         cells.discordOverview = cell({
-          target: channelName(overview.channelId) ?? "its overview channel", mode: "edited after each App Store release", state: problem ? "stopped" : done ? "on" : "new",
-          last: done?.at, problem, url: link(overview.channelId), note: done ? `shows ${done.what}` : "its first message goes out with the next App Store release",
+          target: channelName(overview.channelId) ?? "its overview channel", mode: "kept current with the App Store version", state: problem ? "stopped" : done ? "on" : "new",
+          last: done?.at, problem, url: link(overview.channelId), note: done ? `shows ${done.what}` : "its first message goes out once the app is on the App Store",
         });
       }
       const suggest = (name: string) => { const c = channels.find(x => x.name === name); return c ? `#${c.name} ${c.id}` : undefined; };
@@ -512,7 +519,16 @@ export function managedSnapshot(live: RunnerConfig, store: ManagedStore, now = n
       const why = !cells[id] && isSwitchable(id) ? whyNever(policy, id) : null;
       if (why) never[id] = why;
     }
-    return { repo, name: short, is, cells, canAdd: canSwitchOn(live, repo).filter(a => !never[a]), modes, never, hints };
+    const found: ManagedThing["found"] = {};
+    const facts = config.appScan && json<AppFacts>(factsKey(repo));
+    if (facts) {
+      for (const [area, f] of Object.entries(candidates({ ...facts, repo }, live)) as [SwitchArea, Found][]) {
+        if (!cells[area] && !never[area]) found[area] = { ...f, why: line(f.why, 120), ...(f.text ? { text: line(f.text, 120) } : {}) };
+      }
+      // One setup (the content block) covers both.
+      if (found.seo) delete found.aeo;
+    }
+    return { repo, name: short, is, cells, canAdd: canSwitchOn(live, repo).filter(a => !never[a]), modes, never, hints, found };
   });
 
   // The most managed first, so the apps that matter most are at the top.
@@ -543,7 +559,7 @@ export const STATES: Record<CellState, { icon: string; color: string; text: stri
   running: { icon: "◐", color: "36", text: "running now" },
   watch: { icon: "◌", color: "34", text: "watches only" },
   you: { icon: "!", color: "33", text: "needs you" },
-  stopped: { icon: "✕", color: "31", text: "stopped" },
+  stopped: { icon: "✕", color: "31", text: "failed" },
   new: { icon: "…", color: "2", text: "no run yet" },
   off: { icon: "○", color: "2", text: "off" },
 };
@@ -635,9 +651,10 @@ export function managedView(snap: ManagedSnapshot, state: ManagedState, o: { wid
       const cells = areas.map((a, i) => {
         row.push({ from: 2 + nameWidth + i * col, pick: { repo: t.repo, area: a.id } });
         const cell = t.cells[a.id as AreaId];
-        const text = !cell ? (t.never[a.id as AreaId] ? "-" : `${STATES.off.icon} off`) : cell.staged ? `→ ${cell.staged}` : `${STATES[cell.state].icon} ${cell.state === "off" ? "off" : cell.settingUp ? "add" : cell.last ? ago(cell.last, now).replace("today", "0d") : "–"}`;
+        const text = !cell ? (t.never[a.id as AreaId] ? "-" : t.found[a.id as SwitchArea] ? "+ add" : `${STATES.off.icon} off`) : cell.staged ? `→ ${cell.staged}` : `${STATES[cell.state].icon} ${cell.state === "off" ? "off" : cell.settingUp ? "add" : cell.last ? ago(cell.last, now).replace("today", "0d") : "–"}`;
         if (here && a.id === state.area) return `${c("7", pad(text, col - 1))} `;
         if (cell?.staged) return pad(c("1;35", text), col);
+        if (!cell && text.startsWith("+")) return pad(c("36", text), col);
         return pad(cell ? `${c(STATES[cell.state].color, text.slice(0, 1))}${c("2", text.slice(1))}` : c("2", text), col);
       });
       hits.set(lines.length, row);
@@ -679,6 +696,11 @@ export function managedDetail(snap: ManagedSnapshot, state: ManagedState, o: { w
   if (!cell) {
     const never = thing.never[area.id as AreaId];
     if (never) return [head, ...wrap(`- Can't be turned on here: ${never}. ${area.name}: ${area.what}.`, Math.max(20, o.width - 2)).map(l => c("2", l))].map(l => clip(l, o.width));
+    const found = thing.found[area.id as SwitchArea];
+    if (found) {
+      const how = found.fill ? "Space adds it" : `Space has isobot set it up: it needs ${NEEDS[area.id as SwitchArea]}`;
+      return [head, ...wrap(`+ Found ${found.why}. ${area.name}: ${area.what}. ${how}.`, Math.max(20, o.width - 2)).map(l => c("36", l))].map(l => clip(l, o.width));
+    }
     const how = isSwitchable(area.id) ? (thing.canAdd.includes(area.id) ? "Space switches it on." : `Space has isobot set it up: it needs ${NEEDS[area.id]}.`) : area.id === "discord" ? "Ask isobot in the staff chat to create its category." : "";
     return [head, ...wrap(`○ Off: not set up yet. ${area.name}: ${area.what}. ${how}`.trim(), Math.max(20, o.width - 2)).map(l => c("2", l))].map(l => clip(l, o.width));
   }
@@ -717,9 +739,11 @@ export function managedHeader(snap: ManagedSnapshot, color: boolean, width = Inf
   const n = (state: CellState) => cells.filter(x => x.cell.state === state).length;
   const parts = [`${snap.things.length} apps and sites`, `${snap.areas.length} areas`, n("running") ? `${n("running")} running` : ""].filter(Boolean).join(" · ");
   const you = n("you") ? c("33", ` · ${n("you")} need you`) : "";
-  const stopped = (n("stopped") ? c("31", ` · ${n("stopped")} stopped`) : "") + (n("off") ? c("2", ` · ${n("off")} off`) : "");
+  const stopped = (n("stopped") ? c("31", ` · ${n("stopped")} failed`) : "") + (n("off") ? c("2", ` · ${n("off")} off`) : "");
+  const found = snap.things.reduce((sum, t) => sum + Object.keys(t.found).filter(a => !t.cells[a as AreaId]).length, 0);
+  const add = found ? c("36", ` · ${found} to add`) : "";
   if (width < NARROW) return `${c("1", "Managed")}${you}${stopped}`;
-  return `${c("1", "Managed by isobot")}  ${c("2", parts)}${you}${stopped}`;
+  return `${c("1", "Managed by isobot")}  ${c("2", parts)}${you}${stopped}${add}`;
 }
 
 /** Everything as plain lines, for a pipe or a quick look without the full-screen view. */
@@ -730,8 +754,8 @@ export function managedText(snap: ManagedSnapshot, o: { width: number; color: bo
     ...managedView(snap, { ...none, mode: "areas" }, { ...o, width }).lines, "", legend(o.color)].join("\n");
 }
 
-const legend = (color: boolean) => Object.values(STATES).map(s => `${color ? `\x1b[${s.color}m${s.icon}\x1b[0m` : s.icon} ${s.text}`).join("  ") + "  - can't be on here; times are since its last run";
-const SHORT: Record<CellState, string> = { on: "on", running: "busy", watch: "watch", you: "you", stopped: "stopped", new: "new", off: "off" };
+const legend = (color: boolean) => Object.values(STATES).map(s => `${color ? `\x1b[${s.color}m${s.icon}\x1b[0m` : s.icon} ${s.text}`).join("  ") + "  + found, Space adds it  - can't be on here; times are since its last run";
+const SHORT: Record<CellState, string> = { on: "on", running: "busy", watch: "watch", you: "you", stopped: "failed", new: "new", off: "off" };
 const shortLegend = () => (Object.keys(STATES) as CellState[]).map(k => `\x1b[${STATES[k].color}m${STATES[k].icon}\x1b[0m ${SHORT[k]}`).join(" ");
 
 // ── The full-screen view ─────────────────────────────────────────────────────
@@ -819,11 +843,17 @@ export function withEdits(snap: ManagedSnapshot, edits: readonly ManagedEdit[], 
   }
   for (const e of edits) {
     if (e.kind === "add") {
-      things.push({ repo: e.repo, name: e.repo.split("/")[1], is: ["new"], canAdd: [], modes: {}, never: { ...BUILT_IN }, hints: {}, cells: { builds: { ...blank(`builds PRs; you merge. Checks: ${e.checks.join("; ")}`), target: "issues and PRs", staged: "on", url: `https://github.com/${e.repo}` } } });
+      things.push({ repo: e.repo, name: e.repo.split("/")[1], is: ["new"], canAdd: [], modes: {}, never: { ...BUILT_IN }, hints: {}, found: {}, cells: { builds: { ...blank(`builds PRs; you merge. Checks: ${e.checks.join("; ")}`), target: "issues and PRs", staged: "on", url: `https://github.com/${e.repo}` } } });
       continue;
     }
-    const thing = things.find(t => t.repo === e.repo);
+    const thing = things.find(t => t.repo.toLowerCase() === e.repo.toLowerCase());
     if (!thing) continue;
+    if (e.kind === "fill") {
+      for (const [area, mode] of Object.entries(e.modes) as [SwitchArea, AreaMode][]) {
+        thing.cells[area] = { ...(thing.cells[area] ?? blank(mode === "off" ? "its setup is written; Space switches it on" : "starts at its next scheduled run")), target: thing.found[area]?.why ?? "found by the scan", staged: mode };
+      }
+      continue;
+    }
     if (e.kind === "setup" && e.on) thing.cells[e.area] = { ...thing.cells[e.area]!, staged: "on", setup: true, note: `isobot first has to add ${NEEDS[e.area]}; you merge its PR${e.details ? `. You said: ${e.details}` : ""}` };
     else if (e.kind === "setup") thing.cells[e.area] = { ...blank(`isobot works out ${NEEDS[e.area]}`), target: "its setup", note: e.details ? `you said: ${e.details}` : null, staged: "add" };
     else thing.cells[e.area] = { ...(thing.cells[e.area] ?? blank("starts at its next scheduled run")), staged: e.mode };
@@ -843,14 +873,23 @@ export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[],
   const keep = (message: string) => ({ edits: [...edits], message });
   const thing = snap.things.find(t => t.repo === repo);
   const name = AREAS.find(a => a.id === area)?.name ?? area;
+  const fill = edits.find((e): e is FillEdit => e.kind === "fill" && e.repo.toLowerCase() === repo.toLowerCase() && Boolean(e.modes[area as SwitchArea]));
+  if (fill && isSwitchable(area) && fill.modes[area]) {
+    const can: AreaMode[] = (WATCHABLE as readonly string[]).includes(area) ? ["on", "watch", "off"] : ["on", "off"];
+    // A picked one goes back to being a suggestion after off, which writes its setup without starting it.
+    if (fill.picked && fill.modes[area] === "off") return { edits: edits.filter(e => e !== fill), message: `${repo.split("/")[1]} ${name}: not added` };
+    if (fill.picked) can.sort((a, b) => Number(b === START[area]) - Number(a === START[area]));
+    const mode = can[(can.indexOf(fill.modes[area]!) + 1) % can.length];
+    return { edits: edits.map(e => e === fill ? { ...fill, modes: { ...fill.modes, [area]: mode } } : e), message: `${repo.split("/")[1]} ${name}: ${MODE_TEXT[mode]}; s saves, Space goes on` };
+  }
   if (!thing) {
     const adding = edits.find(e => e.kind === "add" && e.repo === repo);
     if (!adding) return keep("nothing selected");
-    return area === "builds" ? { edits: edits.filter(e => e !== adding), message: `${repo} won't be added` } : keep("save this app first; its areas can be switched after that");
+    return area === "builds" ? { edits: edits.filter(e => e.repo !== repo), message: `${repo} won't be added` } : keep("the scan didn't find what this needs: save this app first, then Space asks for it");
   }
   if (area === "discord") return keep(thing.cells.discord ? "channels are managed on Discord; #read, #posts and #about switch what isobot does there" : "ask isobot in the staff chat to create its category, then Space on #read");
   if (!isSwitchable(area)) return keep("Builds is what makes an app managed, so it can't be switched off here");
-  const staged = edits.find(e => e.kind !== "add" && e.repo === repo && e.area === area);
+  const staged = edits.find(e => e.kind !== "add" && e.kind !== "fill" && e.repo === repo && e.area === area);
   const rest = edits.filter(e => e !== staged);
   const modes = thing.modes[area];
   if (!modes) {
@@ -858,7 +897,10 @@ export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[],
     if (thing.never[area]) return keep(`${name} can't be turned on for ${thing.name}: ${thing.never[area]}`);
     if (thing.canAdd.includes(area)) return { edits: [...rest, { kind: "set", repo, area, mode: "on" }], message: `${thing.name} ${name}: on; s saves` };
     if (setups.some(s => s.repo.toLowerCase() === repo.toLowerCase() && s.area === area)) return keep(`isobot is already setting up ${name} for ${thing.name}; Enter opens the task`);
-    return { ...keep(""), ask: { repo, area, ...(thing.hints[area] ? { text: thing.hints[area] } : {}), label: `Set up ${name} for ${thing.name} (${ASKS[area]}; empty: isobot looks):` } };
+    const found = thing.found[area];
+    if (found?.fill) return { edits: [...edits, found.fill], message: `${thing.name} ${name}: ${MODE_TEXT[found.fill.modes[area]!]}; s saves, Space goes on` };
+    const text = thing.hints[area] ?? found?.text;
+    return { ...keep(""), ask: { repo, area, ...(text ? { text } : {}), label: `Set up ${name} for ${thing.name} (${ASKS[area]}; empty: isobot looks):` } };
   }
   if (onNeedsSetup(area, modes)) {
     // On comes last, so leaving its question unanswered is back at the saved mode.
@@ -898,7 +940,10 @@ export function repoFrom(text: string): string | null {
 
 /** Saving changes: absent, the view is read-only. */
 export interface ManagedEditor {
-  lookUp: (repo: string) => Promise<{ checks: string[] }>;
+  /** Scans an app: what was found (one line), its likely test commands, and the setup of the areas that's enough for. */
+  lookUp: (repo: string) => Promise<{ found: string; checks: string[]; fill: FillEdit | null; problems: string[] }>;
+  /** Runs commands on the app's default branch, each on its own. */
+  test: (repo: string, commands: string[]) => Promise<{ command: string; ok: boolean; output: string }[]>;
   /** `text` says what happened; `unsaved` edits stay staged. */
   save: (edits: ManagedEdit[]) => Promise<{ saved?: SavedEdit; unsaved: ManagedEdit[]; text: string }>;
   /** Areas isobot is setting up. */
@@ -921,7 +966,7 @@ export interface ManagedTuiOptions {
  * The last two lines: what's happening (a prompt, a message, unsaved changes, a save on its way), and under it the keys,
  * which nothing ever covers.
  */
-export function managedFoot(o: { mode: ManagedMode; prompt?: { label: string; text: string } | null; error?: string | null; message?: string; staged?: number; progress?: string; more?: number }, width: number): [status: string, keys: string] {
+export function managedFoot(o: { mode: ManagedMode; prompt?: { label: string; text: string } | null; error?: string | null; message?: string; staged?: number; progress?: string; more?: number; short?: boolean }, width: number): [status: string, keys: string] {
   const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
   const cyan = (s: string) => `\x1b[36m${s}\x1b[0m`;
   if (o.prompt) {
@@ -930,9 +975,13 @@ export function managedFoot(o: { mode: ManagedMode; prompt?: { label: string; te
   }
   const status = o.error ? `\x1b[31mread failed, showing the last read: ${line(o.error)}\x1b[0m`
     : [o.staged ? `\x1b[1;35m${plural(o.staged, "change")} not saved\x1b[0m` : "", o.message ? cyan(o.message) : o.progress ? cyan(o.progress) : ""].filter(Boolean).join(dim(" · "));
-  const keys = [
+  const more = o.more && o.more > 0 ? [`↓ ${o.more} more`] : [];
+  const keys = o.short ? [
+    ...(o.staged ? ["s save", "u undo"] : []), "↑↓←→", "Space on/off", "a add", `tab ${o.mode === "apps" ? "by area" : "by app"}`,
+    "n next", "⏎ open", ...more, "b board", "r refresh", "q quit",
+  ] : [
     ...(o.staged ? ["s save", "u undo all"] : []), "↑↓←→ select", "Space on/watch/off", "a add app", `tab ${o.mode === "apps" ? "by area" : "by app"}`,
-    "n next to look at", "⏎ open", "b board", "r refresh", "q quit", ...(o.more && o.more > 0 ? [`↓ ${o.more} more`] : []),
+    "n next to look at", "⏎ open", "b board", "r refresh", "q quit", ...more,
   ];
   return [status, dim(keys.join(" · "))];
 }
@@ -974,6 +1023,31 @@ export function managedTapFoot(o: Parameters<typeof managedFoot>[0], width: numb
 
 /** Lines kept for the selected cell under the list: a rule, then up to seven lines. */
 const DETAIL = 8;
+/** Under this many rows (a pane sharing its tab) the rows go to the grid: see `managedFrame`. */
+const SHORT_PANE = 30;
+const SHORT_DETAIL = 5;
+
+/**
+ * How a pane's rows are shared out: `top` above the grid, `page` for it, then `detail`, the legend (unless the foot has
+ * it) and the foot. A short pane gets no blank rows: the detail's title sits in its divider, it's only as tall as what it
+ * says (up to 5 rows), and the legend is on the message line while there's no message.
+ */
+export function managedFrame(detail: string[], width: number, height: number, foot: number): { short: boolean; top: number; page: number; detail: string[] } {
+  const narrow = width < NARROW;
+  const short = !narrow && height < SHORT_PANE;
+  const rule = (n: number) => `\x1b[2m${"─".repeat(Math.max(0, n))}\x1b[0m`;
+  const top = short ? 1 : 2;
+  let rows: string[];
+  if (short) {
+    const title = cut(detail[0] ?? "", width - 6);
+    rows = [`${rule(2)} ${title} ${rule(width - visibleWidth(title) - 4)}`, ...detail.slice(1)].slice(0, SHORT_DETAIL);
+  } else {
+    const room = narrow ? Math.max(6, Math.min(14, Math.floor(height / 3))) : DETAIL;
+    rows = [rule(width), ...detail].slice(0, room);
+    while (rows.length < room) rows.push("");
+  }
+  return { short, top, page: Math.max(1, height - top - rows.length - (short ? 0 : 1) - foot), detail: rows };
+}
 
 export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
   const out = process.stdout;
@@ -991,8 +1065,7 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
   let progress = "";
   let error: string | null = null;
   let message = "";
-  let shown: { hits: ManagedLayout["hits"]; page: number; across: number; foot: Map<number, Hit[]>; footAt: number } = { hits: new Map(), page: 1, across: 1, foot: new Map(), footAt: 0 };
-  const TOP = 2;
+  let shown: { hits: ManagedLayout["hits"]; top: number; page: number; across: number; foot: Map<number, Hit[]>; footAt: number } = { hits: new Map(), top: 2, page: 1, across: 1, foot: new Map(), footAt: 0 };
 
   const draw = () => {
     const width = out.columns ?? 120;
@@ -1002,8 +1075,8 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     const view = managedView(snap, state, { width, color: true });
     const narrow = width < NARROW;
     const tap = narrow ? managedTapFoot({ mode: state.mode, prompt, error, message, staged: edits.length, progress }, width) : null;
-    const room = narrow ? Math.max(6, Math.min(14, Math.floor(height / 3))) : DETAIL;
-    const page = Math.max(1, height - TOP - room - 1 - (tap ? tap.lines.length : 2));
+    const frame = managedFrame(managedDetail(snap, state, { width, color: true }), width, height, tap ? tap.lines.length : 2);
+    const { page, short } = frame;
     // Follow the selection; at the first row, show the headings above it too.
     let top = Math.min(state.top, Math.max(0, view.lines.length - page));
     if (view.at < top + 1) top = Math.max(0, view.at - 1);
@@ -1011,18 +1084,17 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     state = { ...state, top, left: state.mode === "apps" ? view.left : state.left };
     const body = view.lines.slice(top, top + page);
     while (body.length < page) body.push("");
-    const detail = [`\x1b[2m${"─".repeat(width)}\x1b[0m`, ...managedDetail(snap, state, { width, color: true })].slice(0, room);
-    while (detail.length < room) detail.push("");
     const more = view.lines.length - top - page;
-    const foot = tap?.lines ?? managedFoot({ mode: state.mode, prompt, error, message, staged: edits.length, progress, more }, width);
-    const screen = [managedHeader(snap, true, width), "", ...body, ...detail, narrow ? shortLegend() : legend(true), ...foot];
-    shown = { hits: view.hits, page, across: view.across, foot: tap?.hits ?? new Map(), footAt: Math.min(screen.length, height) - foot.length };
+    const foot = tap?.lines ?? managedFoot({ mode: state.mode, prompt, error, message, staged: edits.length, progress, more, short }, width);
+    if (short && !foot[0]) foot[0] = shortLegend();
+    const screen = [managedHeader(snap, true, width), ...(short ? [] : [""]), ...body, ...frame.detail, ...(short ? [] : [narrow ? shortLegend() : legend(true)]), ...foot];
+    shown = { hits: view.hits, top: frame.top, page, across: view.across, foot: tap?.hits ?? new Map(), footAt: Math.min(screen.length, height) - foot.length };
     out.write(`\x1b[?2026h\x1b[H${screen.slice(-height).map(l => `${cut(l, width)}\x1b[K`).join("\r\n")}\x1b[J\x1b[?2026l`);
   };
   const hitAt = (x: number, y: number): Hit | undefined => {
     // A click on the detail selects nothing, and while a prompt is open only its buttons count.
     const row = y >= shown.footAt ? shown.foot.get(y - shown.footAt)
-      : !prompt && y >= TOP && y < TOP + shown.page ? shown.hits.get(y - TOP + state.top) : undefined;
+      : !prompt && y >= shown.top && y < shown.top + shown.page ? shown.hits.get(y - shown.top + state.top) : undefined;
     return row?.filter(h => h.from <= x).at(-1);
   };
   const refresh = () => {
@@ -1058,17 +1130,35 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     prompt = { label: "Add app (owner/repo or a GitHub link):", text: "", enter: text => {
       const repo = repoFrom(text);
       if (!repo) { message = "that isn't owner/repo"; return; }
-      const there = snap?.things.find(t => t.repo.toLowerCase() === repo.toLowerCase());
-      if (there) { state = { ...state, repo: there.repo }; message = `${there.repo} is already here`; return; }
-      work(`looking up ${repo}…`, async () => {
-        const { checks } = await edit.lookUp(repo);
-        prompt = { label: `Test command for ${repo.split("/")[1]}:`, text: checks.join(" && "), enter: command => {
-          if (!command.trim()) { message = "not added: isobot needs a command that tests a change"; return; }
-          stage([...edits, { kind: "add", repo, checks: [command.trim()] }]);
-          state = { ...state, mode: "apps", repo, area: "builds" };
-          message = `${repo} added: s saves it. isobot's config is public, so its name will be too`;
+      const there = base?.things.find(t => t.repo.toLowerCase() === repo.toLowerCase());
+      work(`scanning ${repo}…`, async () => {
+        const { found, checks, fill, problems } = await edit.lookUp(there?.repo ?? repo);
+        const unread = problems.length ? `; couldn't read ${problems[0]}` : "";
+        const others = () => edits.filter(e => !(e.repo.toLowerCase() === repo.toLowerCase() && (e.kind === "fill" || e.kind === "add")));
+        const added = (name: string, fills: FillEdit | null) => {
+          state = { ...state, mode: "apps", repo: name, area: fills ? Object.keys(fills.modes)[0] : "builds" };
+          return `found ${found}${unread}; Space changes an area, s saves`;
+        };
+        if (there) {
+          state = { ...state, mode: "apps", repo: there.repo };
+          if (!fill) return `${there.repo} already has everything the scan can set up${unread}`;
+          stage([...others(), fill]);
+          return added(there.repo, fill);
+        }
+        prompt = { label: `Test commands for ${repo.split("/")[1]} (;; between them; they run before it's added):`, text: checks.join(" ;; "), enter: typed => {
+          const commands = typed.split(";;").map(c => c.trim()).filter(Boolean);
+          if (!commands.length) { message = "not added: isobot needs a command that tests a change"; return; }
+          work(`running ${plural(commands.length, "test command")} on ${repo}; this can take several minutes…`, async () => {
+            const results = await edit.test(repo, commands);
+            const good = results.filter(r => r.ok).map(r => r.command);
+            const bad = results.filter(r => !r.ok);
+            const why = bad.length ? `${bad[0].command.slice(0, 60)} failed: ${line(whyFailed(bad[0].output), 160)}` : "";
+            if (!good.length) return `not added: ${why}`;
+            stage([...others(), { kind: "add", repo, checks: good }, ...(fill ? [fill] : [])]);
+            return `${bad.length ? `left out ${plural(bad.length, "command")} (${why}); ` : ""}${added(repo, fill)}. isobot's config is public, so its name will be too`;
+          });
         } };
-        return "";
+        return `found ${found}${unread}`;
       });
     } };
   };

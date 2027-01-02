@@ -22,6 +22,10 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
 
    Health.md's Android check is why: 67 failures in 25 jobs (to 2027-01-01). Of the 39 on the Mac mini, none was traced
    to the change being built; the others weren't looked into.
+   - A check that says a committed record of a slow device test is out of date (`evidenceRuns`, `evidenceRun.ts`) makes
+     the runner run that test on the commit, on the job's device, and commit the new record: at most 4 times per build,
+     with no builder round. If the test itself fails, its output goes to the builder like any failed check. The gates
+     are the same: the checks run again on the new commit. See [Recorded device tests](runner.md#recorded-device-tests).
 2. **Review.** A read-only reviewer judges the change and sorts what it finds:
    - **Important** (`concerns`): problems this change introduces that the builder can fix. Each names the file and
      line, and the class of bug with every place it occurs, so one round fixes all of them. Only these earn a round.
@@ -206,7 +210,9 @@ someone runs it. The nightly run fills that gap (`runner/src/nightlyE2e.ts`): on
    `main` and install it, in the checkout under the check sandbox with `$ISOBOT_IOS_SIMULATOR` / `$ANDROID_SERIAL`.
    A failed setup counts as a failure and that platform's tests don't run. Keep build output inside the checkout (`-derivedDataPath
    .derived/nightly`): the checkout is deleted after the run, while Xcode's default DerivedData would keep a new
-   folder for every night's checkout path.
+   folder for every night's checkout path. All tests share that install, so `beforeEach` (same shape) runs before
+   every test: use it to clear the app's data (`argent run clear-app-data`), or one test's leftovers fail the next.
+   One that fails is logged and the test still runs.
 4. **Tests.** Every test under `.argent/e2e` (nested folders too, not `fixtures/` or `suite.config.yaml`) whose
    `requires:` names one of the run's platforms, each on its own, exactly as a PR's: `argent e2e run <test>
    --platform <p> --device "$ISOBOT_IOS_SIMULATOR"` under the check sandbox, with the same refusals (`script:` steps,
@@ -234,6 +240,9 @@ someone runs it. The nightly run fills that gap (`runner/src/nightlyE2e.ts`): on
     "setup": {
       "ios": ["xcodebuild build -project … -scheme … -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/nightly",
               "xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" .derived/nightly/Build/Products/Debug-iphonesimulator/….app"]
+    },
+    "beforeEach": {
+      "ios": ["argent run clear-app-data --udid \"$ISOBOT_IOS_SIMULATOR\" --bundleId …"]
     }
   }
 }

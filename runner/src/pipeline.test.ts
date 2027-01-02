@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import type { CiFailure } from "./ciErrors.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RunnerConfig } from "./config.js";
 import { Notifier } from "./notify.js";
-import { alreadyDone, approvalMarker, buildTask, leaseMarker, parseBlockers, Pipeline, slug, type PipelineDeps } from "./pipeline.js";
+import { alreadyDone, approvalMarker, buildTask, leaseMarker, parseBlockers, Pipeline, slug, type PipelineDeps, type RepoOps } from "./pipeline.js";
 import type { CheckReport } from "./policy.js";
 import { Store } from "./store.js";
 import { COMMUNITY_MARKER, DISCORD_REPLY_MARKER } from "./notes.js";
@@ -480,6 +482,45 @@ test("a check that fails on its setup retries on fresh devices, without a builde
   await cycle(pipeline);
   assert.equal(builder.implementCalls, 1, "the builder's commit is kept");
   assert.deepEqual(github.merged, [100]);
+});
+
+test("an out-of-date test record is renewed by the runner, without a builder round", async () => {
+  const stale = checkFailure("ValueError: evaluation implementation changed; rerun the full model gate: LocalSpeech.kt");
+  const ok: CheckReport = { configured: true, passed: true, results: [{ command: "x", ok: true, output: "" }] };
+  // readCommand's output for a file holding "{}\n".
+  const data = Buffer.from("{}\n");
+  const back = `<isobot-file ${createHash("sha256").update(data).digest("hex")} ${gzipSync(data).toString("base64")}>`;
+  const { github, pipeline, builder, store, repo } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false,
+      evidenceRuns: [{ name: "model test", when: "rerun the full model gate", run: "run-it", files: { "out/r.json": "artifacts/r.json" } }] };
+  }, [stale, ok, { ...ok, results: [{ command: "read", ok: true, output: back }] }]);
+  const put: string[] = [];
+  (repo as RepoOps).putFiles = async (_dir, files) => { put.push(...files.map(f => `${f.path}=${f.data}`)); };
+  const id = "codybontecou/time.md#62";
+  github.add(OWNER, NAME, 62, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.deepEqual(put, ["artifacts/r.json={}\n"]);
+  assert.equal(builder.reviseFeedback.length, 0);
+  const events = store.eventsSince(0, { jobId: id }).flatMap(e => e.data ? [e.data] : []);
+  assert.ok(events.some(d => d.type === "evidence_run" && d.passed));
+  assert.deepEqual(github.merged, [100]);
+});
+
+test("a recorded test that fails on the change goes to the builder, and nothing merges", async () => {
+  const stale = checkFailure("rerun the full model gate: LocalSpeech.kt");
+  const broken = checkFailure("FAILURES!!! transcribes the sample");
+  const { github, pipeline, builder, store, repo } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false,
+      evidenceRuns: [{ name: "model test", when: "rerun the full model gate", run: "run-it", files: { "out/r.json": "artifacts/r.json" } }] };
+  }, Array.from({ length: 30 }, (_, i) => i % 2 ? broken : stale));
+  (repo as RepoOps).putFiles = async () => { throw new Error("nothing to write"); };
+  github.add(OWNER, NAME, 63, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.match(builder.reviseFeedback[0], /transcribes the sample/);
+  const events = store.eventsSince(0, { jobId: "codybontecou/time.md#63" }).flatMap(e => e.data ? [e.data] : []);
+  const runs = events.filter(d => d.type === "evidence_run").length;
+  assert.ok(runs >= 1 && runs <= 4, `${runs} runs`);
+  assert.equal(github.merged.length, 0);
 });
 
 test("a setup failure that outlasts its retries goes to the builder, once if nothing changes", async () => {
@@ -2451,6 +2492,45 @@ test("a runner that doesn't build hands a queued job to one that does, and drops
   await pipeline.renewLeases();
   assert.equal(store.get(id), null);
   assert.ok(store.eventsSince(0, { jobId: id }).some(e => e.kind === "claim" && /taken over by control/.test(e.detail ?? "")));
+});
+
+test("a restarted runner keeps its queue until it knows whether another runner builds", async () => {
+  const { github, pipeline, store, clock } = setup();
+  for (const n of [94, 95]) github.add(OWNER, NAME, n, "Change", ["isobot:ready"]);
+  await pipeline.discover();
+  const before = github.comments.length;
+  const deps = (pipeline as unknown as { deps: ConstructorParameters<typeof Pipeline>[0] }).deps;
+  let settled = false;
+  deps.builds = "parity";
+  deps.buildsSettled = () => settled;
+  assert.deepEqual(await pipeline.handOffQueued(), []);
+  clock.t += 6 * 60_000;
+  await pipeline.renewLeases();
+  deps.builds = "on";
+  assert.deepEqual(await pipeline.adoptLapsed(), []);
+  assert.equal(github.comments.length, before, "no new comments");
+  assert.equal(store.inState("queued").length, 2);
+
+  deps.builds = "parity";
+  settled = true;
+  assert.equal((await pipeline.handOffQueued()).length, 2, "the container is known to build: handed off");
+});
+
+test("a job nobody took is taken back with one claim comment, not one more each time", async () => {
+  const { github, pipeline, store } = setup();
+  github.add(OWNER, NAME, 96, "Change", ["isobot:ready"]);
+  await pipeline.discover();
+  const deps = (pipeline as unknown as { deps: ConstructorParameters<typeof Pipeline>[0] }).deps;
+  for (let round = 0; round < 3; round++) {
+    deps.builds = "parity";
+    assert.equal((await pipeline.handOffQueued()).length, 1);
+    deps.builds = "on";
+    assert.equal((await pipeline.adoptLapsed()).length, 1);
+  }
+  const claims = github.commentsFor(OWNER, NAME, 96).filter(body => body.includes("isobot:lease"));
+  assert.equal(claims.length, 1);
+  assert.doesNotMatch(claims[0], /stopped renewing/);
+  assert.equal(store.get("codybontecou/time.md#96")!.state, "queued");
 });
 
 test("takeover continues the PR on the branch the other runner recorded, even after a title change", async () => {

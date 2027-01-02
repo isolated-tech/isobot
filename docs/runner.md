@@ -64,6 +64,7 @@ doesn't propose your whole backlog.
 | --- | --- |
 | `status` | Whether the runner is alive (heartbeat), what it's building, pauses, recent jobs |
 | `queue [--json \| --watch [seconds]]` | What's building, queued (in start order), waiting on CI or review, and failed in the last 48 h, on every runner. `--watch` redraws it and reports to the terminal tab ([in Rex](#the-queue-in-rex)) |
+| `managed scan <owner/repo> [--json] [--test]` | What isobot can work out about an app, and what each area still needs ([Managed apps](#managed-apps)) |
 | `managed [--json \| --watch [seconds]]` | Every app and site isobot manages, by area, with what needs you ([Managed apps](#managed-apps)) |
 | `job <approve \| stop \| retry \| dismiss> <repo#n>` | The board's task buttons from the terminal: the same label change, on the job's timeline |
 | `pause` / `resume` | Stop or restart claiming new work |
@@ -122,7 +123,7 @@ what isobot may do there, its last and next run, what it found, and what to do w
 | ◐ running now | A build or release is under way |
 | ◌ watches only | It measures and reports but changes nothing (Apple Ads in `report`, a site with `perWeek: 0`) |
 | ! needs you | A proposal waits for your ✅, a bet or a security step only you can do, merges paused after a bad one |
-| ✕ stopped | It gave up (translation PRs failing CI), its last run failed, or it's overdue |
+| ✕ failed | Its last run failed or found nothing to read, it's overdue, or it gave up (translation PRs failing CI). The area is still on |
 | … no run yet | Set up, nothing recorded |
 | ○ off | You switched it off; its setup is kept |
 | ○ off, no setup yet | The app could have it; Space starts it |
@@ -130,6 +131,9 @@ what isobot may do there, its last and next run, what it found, and what to do w
 
 Under 80 columns (a phone) the names get shorter and the grid scrolls sideways: swipe, `[` and `]`, or tap the
 `‹ 1–5/21 ›` in its corner. The detail wraps instead of being cut, and the keys are buttons to tap.
+
+Under 30 rows (a pane sharing its tab, as in Rex's Boards) the grid gets the room: the detail shrinks to what it says, and
+the legend shows only while there's no message. Zoom the pane for the full text.
 
 Arrows, the wheel or a click select, `n` jumps to the next cell that needs a look, Enter or `o` opens its page, `b`
 the board. What's managed comes from `runner/config/isobot.json`, and how it's going from the records the duties keep in
@@ -157,9 +161,34 @@ branch up to date if `main` moved) and one save has to merge before the next.
   translations). For the others Space asks for what you know (a site, a store id), and the save files an
   `isobot:ready` issue in this repository from your account: isobot writes the block and opens a PR **you** merge. The
   square shows `… add` meanwhile. The issue is public.
-- **Adding an app** takes `owner/repo` or a GitHub link, checks isobot can read it (its GitHub App has to be installed
-  there), and suggests a test command from what's in its root. It starts at `"autonomy": "pr"`: isobot opens PRs and you
-  merge them. This repository is public, so a private app's name becomes public with it.
+- **Adding an app** takes `owner/repo` or a GitHub link and [scans it](#managed-apps). It shows the test commands it worked out
+  from the project's layout; on Enter they run on the default branch, in the checks' sandbox, and only those that pass are kept.
+  Every area the scan is enough for is then set up in the same change ([appFill.ts](../runner/src/appFill.ts)): crashes on, pricing
+  watching, and growth, parity, the site audit, nightly e2e and Discord updates written but off, so Space is enough later. Its App
+  Store id goes in `appStore.apps`, which also brings in its store reviews and analytics. Space changes any of them before `s` saves.
+  Releases, SEO and store listings still need their own setup. An app that's already managed is scanned the same way, for what it
+  doesn't have yet. New apps start at `"autonomy": "pr"`: isobot opens PRs and you merge them. This repository is public, so a private
+  app's name becomes public with it.
+
+**Scanning an app** ([appScan.ts](../runner/src/appScan.ts)). `runner managed scan <owner/repo>` shows what isobot can work out
+by itself: the store apps (an id in the code counts when the store account has an app with it), the site (a home page that names its own
+address), StoreKit files, recorded tests, Discord channels and a test command, then which areas are ready and what the others need. It works
+for apps that aren't managed yet, and changes nothing. `--json` prints the facts, `--test` runs the test commands too.
+
+**The nightly scan** ([appRescan.ts](../runner/src/appRescan.ts), duty `app-scan`). With an `appScan` block, the lead runner scans every
+managed app again once a night (`hours`, default `[1, 7]`), without a model call. An area it found something for and that isn't set up
+shows `+ add`. Space adds it:
+
+- When the scan is enough for the whole setup (crashes, pricing, parity, the site audit, nightly e2e, Discord updates), Space stages it
+  on, or watching for pricing. Further presses go through its modes; "off" writes the setup without starting it, which also ends the
+  suggestion. After the last mode it's a suggestion again.
+- For the others (releases, SEO, store listings, Discord reading) Space asks as it always does, with the answer filled in.
+
+Something an app didn't have on earlier nights is posted to isobot's Discord feed once. An app's first scan is the baseline: it shows here but isn't
+posted. Suggestions follow the config, so one goes away when the area is set up, switched off or listed in `never`. When either store
+account can't be read the night is tried again at the next look (20 min), and a repository that can't be read keeps its last good scan.
+It doesn't notice a second store for an area that already runs for one, such as pricing set up for the App Store only.
+`runner managed rescan [owner/repo]` scans now.
 
 ##### Discord columns
 
@@ -167,7 +196,7 @@ branch up to date if `main` moved) and one save has to merge before the next.
 | --- | --- | --- |
 | `#chan`, Discord channels | The app's category on the server and its channels. Needs you when `discordCategories` has no name that's on the server, such as after a rename: isobot then reads nothing there | Not a switch: channels are made on Discord, or by isobot when you ask in the staff chat |
 | `#read`, Discord reading | When triage last read those channels, and how old the newest message from a person is | Triage skips them. Back on, it starts from then; what was said meanwhile isn't triaged |
-| `#posts`, Discord updates | The last beta or App Store version posted in the updates channel, and the next one waiting | No beta or launch posts. The overview message still follows releases |
+| `#posts`, Discord updates | The last beta or App Store version posted in the updates channel, and the next one waiting | No beta or launch posts. The overview message still follows the App Store |
 | `#about`, Discord overview | The version the [overview message](#app-overview-channel) shows | The message stays as it is |
 
 Each triage pass records the server's layout and what it read, and the train and beta posts record what they posted
@@ -636,7 +665,8 @@ that dies, sleeps or is switched off stops renewing, and its lease lapses.
   (and `isobot:land` PRs) whose every lease has run out, and claims them with a ♻️ comment naming the runner
   that went quiet. One with an open PR continues from its pushed branch; one that never got that far is built
   again from the start, since its work so far is on the Mac that went away. Two runners adopting at once settle
-  it like any claim race. Issues with `isobot:stop`, `isobot:cleanup` or a fresh `isobot:ready` are left alone.
+  it like any claim race. A runner that offered a job to others and takes it back itself replaces its old claim
+  comment instead of adding one. Issues with `isobot:stop`, `isobot:cleanup` or a fresh `isobot:ready` are left alone.
 - **A Mac back from sleep checks before it acts.** A runner whose own lease ran out looks for a newer claim by
   another runner before it builds, renews, pushes or merges, and drops the job if there is one (`claim
   superseded` in the timeline). Nobody else took it? It renews and carries on.
@@ -1310,13 +1340,14 @@ staff channel hears about it.
 
 #### App overview channel
 
-`train.overview` (`channelId`, optional `description` and `links`: `[{ "label", "url" }]`, needs `launch`) keeps one
-bot-owned message in the app's overview channel current. Each time a version goes live on the App Store
-(`READY_FOR_DISTRIBUTION`, with the launch post; betas don't touch it) the runner edits that message in place: the
-app's name and version, the description, the App Store link and `links`, a list of the other trains' apps
-(their `launch.name` and store link), and the release's launch captures as attachments. The first time it posts the
-message and keeps its id in the store; if the message was deleted it posts a new one. A failed edit only logs a
-warning. The description and links come from config, not generated.
+A repository's `overview` keeps one bot-owned message in the app's overview channel current (`runner/src/overviews.ts`),
+with or without a release train: `channelId`, optional `description`, `links` (`[{ "label", "url" }]`), `name` and `appId`
+(the last two default from `train` and `betas`). Every 30 minutes, with the beta posts, the runner reads the version on
+sale on the App Store and builds the message: name, version, description, App Store link, `links`, and the other apps
+with an overview. If it differs from the one that's up, it edits that message in place, so a config change shows up too. The
+first time, or if the message was deleted when it next changes, it posts a new one. An app that isn't on the App Store
+yet gets its message, and its place in the others' lists, once it is. A failure shows in `runner managed` and is tried again.
+`npm run runner -- overviews` prints every message without posting; `overviews run` posts and edits them now.
 
 GitSync.md, Health.md, Whereday and Vox.md trains ship to TestFlight, and their weekly production release
 (below) puts the tested builds on the App Store. All four have the [fast lane](#fast-lane-for-urgent-fixes) for urgent fixes.
@@ -2157,6 +2188,23 @@ use that:
   each new simulator gets argent's accessibility settings before its first boot
   (`argent run boot-device --prepareOnly`). Without them argent "could not verify all pre-boot
   accessibility settings" and e2e element waits can miss what's on screen.
+  `android.memoryMb` sets the emulator's RAM over the template's (Vox.md: 4096, for its model test).
+- <a id="recorded-device-tests"></a>**Recorded device tests.** Some repositories commit the record of a slow device test, tied to the contents of
+  the files it covers, and fail a check when one changes. `evidenceRuns` lets the runner renew the record: when a
+  failed check's output contains `when`, it runs `run` in the check sandbox with `platform`'s device up, then copies
+  each of `files` (what `run` wrote, in a path git ignores → where the repository keeps it) into the change and commits them:
+
+  ```json
+  "evidenceRuns": [{
+    "name": "Android model test", "when": "rerun the full model gate", "platform": "android",
+    "run": "python3 scripts/run-model-test.py --output build/model-test",
+    "files": { "build/model-test/receipt.json": "validation/receipt.json" }
+  }]
+  ```
+
+  `run` must exit 0 only when the test passed. Each file must fit in about 5,500 characters once compressed, since a Mac
+  behind the relay sends back output, not files. The run shows as an `evidence_run` event with its minutes. On the
+  relay it runs on a snapshot commit, so a record mustn't require its commit to be in the branch's history.
 - **Installing the app for the runner's e2e run.** `devices.<platform>.install` is a command that
   builds the change and installs it on `$ISOBOT_IOS_SIMULATOR` or `$ANDROID_SERIAL`. The runner
   runs it once per platform before it runs the change's e2e tests, so the results don't depend on
